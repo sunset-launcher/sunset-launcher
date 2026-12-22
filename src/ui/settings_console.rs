@@ -530,6 +530,16 @@ impl McLauncherApp {
                     tr(lang, "settings.offline_mode"),
                 ) {
                     let _ = save_launcher_settings(&self.paths, &self.settings);
+                    self.sync_friends_config();
+                }
+                ui.add_space(4.0);
+                if ui_checkbox(
+                    ui,
+                    "settings_minimize_to_tray",
+                    &mut self.settings.minimize_to_tray_on_close,
+                    tr(lang, "settings.minimize_to_tray"),
+                ) {
+                    let _ = save_launcher_settings(&self.paths, &self.settings);
                 }
                 ui.add_space(4.0);
                 if ui_checkbox(
@@ -549,6 +559,96 @@ impl McLauncherApp {
                 ) {
                     let _ = save_launcher_settings(&self.paths, &self.settings);
                 }
+            });
+
+            ui.add_space(12.0);
+
+            // 5b. Friends & Remote Sounds
+            card_frame(false, 0.0).show(ui, |ui| {
+                ui.set_min_width(card_w);
+                ui.set_max_width(card_w);
+                section_header(ui, tr(lang, "settings.friends.title"));
+                let mut f_changed = false;
+                if ui_checkbox(
+                    ui,
+                    "settings_friends_enabled",
+                    &mut self.settings.friends_enabled,
+                    tr(lang, "settings.friends.enable"),
+                ) {
+                    f_changed = true;
+                }
+                ui.add_space(4.0);
+                if ui_checkbox(
+                    ui,
+                    "settings_allow_friend_sounds",
+                    &mut self.settings.allow_friend_sounds,
+                    tr(lang, "settings.friends.allow_sounds"),
+                ) {
+                    f_changed = true;
+                }
+                ui.add_space(6.0);
+                ui_wrap_row(ui, 28.0, |ui| {
+                    ui.label(
+                        egui::RichText::new(tr(lang, "settings.friends.volume"))
+                            .small()
+                            .color(text_secondary()),
+                    );
+                    if ui_int_slider(
+                        ui,
+                        &mut self.settings.friend_sound_volume,
+                        0..=100,
+                        5.0,
+                        "%",
+                        (card_w - 280.0).clamp(110.0, 220.0),
+                    )
+                    .changed()
+                    {
+                        f_changed = true;
+                    }
+                    if ui_button_icon(
+                        ui,
+                        "settings_test_friend_sound",
+                        Some(Icon::Volume),
+                        tr(lang, "settings.friends.test_sound"),
+                        ButtonVariant::Secondary,
+                        true,
+                        26.0,
+                    )
+                    .clicked()
+                    {
+                        crate::sounds::play_builtin_sound_async(
+                            &self.paths,
+                            crate::sounds::BuiltinSound::DiscordPing,
+                            self.settings.friend_sound_volume,
+                        );
+                    }
+                });
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(tr(lang, "settings.friends.broker"))
+                        .small()
+                        .color(text_secondary()),
+                );
+                if ui_text_input(
+                    ui,
+                    "settings_friends_broker_in",
+                    &mut self.settings.friends_broker_addr,
+                    "Auto (broker.emqx.io:1883)",
+                    (card_w - 28.0).clamp(180.0, 360.0),
+                    false,
+                )
+                .changed()
+                {
+                    f_changed = true;
+                }
+                if f_changed {
+                    let _ = save_launcher_settings(&self.paths, &self.settings);
+                    self.sync_friends_config();
+                }
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
+                self.render_github_admin_auth_section(ui, ctx, card_w);
             });
 
             ui.add_space(12.0);

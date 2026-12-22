@@ -1,5 +1,6 @@
 mod accounts_discover;
 pub mod anim;
+mod friends;
 mod instance;
 mod library;
 mod modals;
@@ -24,6 +25,7 @@ use crate::curseforge::{
 use crate::discord::{
     format_presence, unix_now_secs, DiscordActivityKind, DiscordRpc, PresenceState,
 };
+use crate::friends::FriendsService;
 use crate::i18n::{tr, Language};
 use crate::icons::{
     draw_brand_logo, draw_icon, draw_icon_animated, draw_player_pixel_avatar, Icon,
@@ -34,10 +36,11 @@ use crate::launcher::{
 };
 use crate::models::{
     Account, AccountKind, AccountStore, DedicatedServer, DeviceCodeInfo, FilePickPurpose,
-    GameHandle, InstalledProject, InstanceLogFile, JavaInstall, LauncherPaths, LauncherSettings,
-    LauncherUpdateInfo, LoaderKind, LoaderVersionEntry, LogFileKind, ModLoader,
-    ModrinthInstallOutcome, ModrinthProjectType, ModrinthSearchHit, ModrinthSort, ModrinthVersion,
-    MrpackExportOptions, Profile, ProjectSource, ServerHandle, ServerSoftware, ThemePreset,
+    FriendEntry, FriendRuntimeStatus, FriendsStore, GameHandle, InstalledProject, InstanceLogFile,
+    JavaInstall, LauncherPaths, LauncherSettings, LauncherUpdateInfo, LoaderKind,
+    LoaderVersionEntry, LogFileKind, ModLoader, ModrinthInstallOutcome, ModrinthProjectType,
+    ModrinthSearchHit, ModrinthSort, ModrinthVersion, MrpackExportOptions, PendingFriendRequest,
+    Profile, ProjectSource, SavedCustomSound, ServerHandle, ServerSoftware, ThemePreset,
     VersionManifest, VersionType, WorkerEvent,
 };
 use crate::modrinth::{
@@ -66,13 +69,14 @@ use crate::servers::{
     stop_dedicated_server, sync_server_properties_from_model, write_eula_and_properties,
     write_server_properties_entries,
 };
+use crate::sounds::validate_custom_sound_file;
 use crate::storage::{
     copy_instance_dir_contents, delete_account_secret, ensure_instance_mods_dir, instance_dir,
-    load_selected_profile_id, load_selected_server_id, load_servers, remove_instance_dir,
-    rename_instance_dir_for_profile, resolve_selected_profile_index, resolve_selected_server_index,
-    save_accounts, save_launcher_settings, save_profiles, save_selected_profile_id,
-    save_selected_server_id, save_servers, server_dir, unique_instance_dir_name,
-    unique_server_dir_name,
+    load_friends, load_selected_profile_id, load_selected_server_id, load_servers,
+    normalize_friend_code, remove_instance_dir, rename_instance_dir_for_profile,
+    resolve_selected_profile_index, resolve_selected_server_index, save_accounts, save_friends,
+    save_launcher_settings, save_profiles, save_selected_profile_id, save_selected_server_id,
+    save_servers, server_dir, unique_instance_dir_name, unique_server_dir_name,
 };
 use crate::theme::{
     self, accent, accent_text, animated_card, animated_progress_bar, apply_modrinth_theme,
@@ -88,6 +92,7 @@ use crate::theme::{
     ui_text_input, ui_toolbar_row, ui_wrap_row, with_alpha, AlertKind, ButtonVariant, SystemFont,
     CTL_HEIGHT, DANGER, INFO, WARNING,
 };
+use crate::tray::TrayController;
 use eframe::egui::{self, Color32, Margin, Pos2, Rect, Rounding, Sense, Stroke, Vec2};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -103,15 +108,17 @@ enum NavPage {
     Discover,
     Instance,
     Servers,
+    Friends,
     Console,
     Accounts,
     Settings,
 }
 
 impl NavPage {
-    const ALL: [NavPage; 7] = [
+    const ALL: [NavPage; 8] = [
         NavPage::Library,
         NavPage::Servers,
+        NavPage::Friends,
         NavPage::Discover,
         NavPage::Instance,
         NavPage::Console,
@@ -125,6 +132,7 @@ impl NavPage {
             NavPage::Discover => "Discover",
             NavPage::Instance => "Instance",
             NavPage::Servers => "Servers",
+            NavPage::Friends => "Friends",
             NavPage::Console => "Console",
             NavPage::Accounts => "Accounts",
             NavPage::Settings => "Settings",
@@ -137,6 +145,7 @@ impl NavPage {
             NavPage::Discover => tr(lang, "nav.discover"),
             NavPage::Instance => tr(lang, "nav.instance"),
             NavPage::Servers => tr(lang, "nav.servers"),
+            NavPage::Friends => tr(lang, "nav.friends"),
             NavPage::Console => tr(lang, "nav.console"),
             NavPage::Accounts => tr(lang, "nav.accounts"),
             NavPage::Settings => tr(lang, "nav.settings"),
@@ -149,6 +158,7 @@ impl NavPage {
             NavPage::Discover => Icon::Compass,
             NavPage::Instance => Icon::Sliders,
             NavPage::Servers => Icon::Server,
+            NavPage::Friends => Icon::Friends,
             NavPage::Console => Icon::Terminal,
             NavPage::Accounts => Icon::User,
             NavPage::Settings => Icon::Sliders,
@@ -600,6 +610,27 @@ pub struct McLauncherApp {
     new_srv_eula: bool,
     confirm_delete_server_idx: Option<usize>,
 
+    // Friends, Creator Soundboard & System Tray state
+    friends_store: FriendsStore,
+    friends_runtime: HashMap<String, (FriendRuntimeStatus, std::time::Instant)>,
+    friends_connected: bool,
+    friends_broker: String,
+    friends_conn_error: Option<String>,
+    friends_add_code_input: String,
+    friends_service: FriendsService,
+    tray: TrayController,
+    in_tray: bool,
+    tray_quit_requested: bool,
+    gh_admin_token_input: String,
+    gh_admin_client_id: String,
+    gh_show_device_flow: bool,
+    gh_device_code: Option<DeviceCodeInfo>,
+    gh_admin_busy: bool,
+    gh_admin_cancel: Option<Arc<AtomicBool>>,
+    gh_admin_error: Option<String>,
+    admin_sound_target: Option<String>,
+    friend_sound_log: VecDeque<String>,
+
     tx: Sender<WorkerEvent>,
     rx: Receiver<WorkerEvent>,
     icon_tx: Sender<String>,
@@ -607,6 +638,7 @@ pub struct McLauncherApp {
 
 impl McLauncherApp {
     pub fn new(
+        egui_ctx: egui::Context,
         paths: LauncherPaths,
         profiles: Vec<Profile>,
         account_store: AccountStore,
@@ -635,6 +667,30 @@ impl McLauncherApp {
         let saved_server_id = load_selected_server_id(&paths);
         let selected_server_idx =
             resolve_selected_server_index(&servers, saved_server_id.as_deref());
+        let mut friends_store = load_friends(&paths);
+        if friends_store.display_name.trim().is_empty() {
+            let fallback_name = account_store
+                .active_id
+                .as_ref()
+                .and_then(|id| account_store.accounts.iter().find(|a| &a.id == id))
+                .or_else(|| account_store.accounts.first())
+                .map(|a| a.username.clone())
+                .unwrap_or_else(|| "Player".to_string());
+            friends_store.display_name = fallback_name;
+        }
+        let tray_icon_path = if cfg!(target_os = "windows") {
+            paths.root.join("sunset-launcher.ico")
+        } else {
+            paths.root.join("sunset-launcher.png")
+        };
+        let tray = TrayController::spawn(
+            egui_ctx.clone(),
+            tx.clone(),
+            tray_icon_path,
+            tr(settings.language, "tray.open").to_string(),
+            tr(settings.language, "tray.quit").to_string(),
+        );
+        let friends_service = FriendsService::spawn(egui_ctx, paths.clone(), tx.clone());
         let mut app = Self {
             paths,
             profiles,
@@ -803,10 +859,31 @@ impl McLauncherApp {
             new_srv_motd: "A Sunset Launcher Server".to_string(),
             new_srv_eula: false,
             confirm_delete_server_idx: None,
+            friends_store,
+            friends_runtime: HashMap::new(),
+            friends_connected: false,
+            friends_broker: String::new(),
+            friends_conn_error: None,
+            friends_add_code_input: String::new(),
+            friends_service,
+            tray,
+            in_tray: false,
+            tray_quit_requested: false,
+            gh_admin_token_input: String::new(),
+            gh_admin_client_id: String::new(),
+            gh_show_device_flow: false,
+            gh_device_code: None,
+            gh_admin_busy: false,
+            gh_admin_cancel: None,
+            gh_admin_error: None,
+            admin_sound_target: None,
+            friend_sound_log: VecDeque::with_capacity(20),
             tx,
             rx,
             icon_tx,
         };
+        app.sync_friends_config();
+        app.sync_friends_list();
         app.refresh_manifest();
         app.scan_java();
         app.sync_installed_index();
@@ -842,7 +919,7 @@ impl McLauncherApp {
             }
         }
         match self.nav_page {
-            NavPage::Library | NavPage::Servers | NavPage::Settings => {
+            NavPage::Library | NavPage::Servers | NavPage::Friends | NavPage::Settings => {
                 DiscordActivityKind::InLauncher
             }
             NavPage::Discover => DiscordActivityKind::BrowsingModrinth,
@@ -1644,6 +1721,11 @@ impl McLauncherApp {
                 FilePickPurpose::CustomUiFont => {
                     ("Select Font (.ttf / .otf)", "Fonts", &["ttf", "otf"])
                 }
+                FilePickPurpose::AdminSoundFile => (
+                    "Select Audio (.mp3 / .wav / .ogg)",
+                    "Audio",
+                    &["mp3", "wav", "ogg"],
+                ),
             };
         thread::spawn(move || {
             let path = pick_file(title, filter_label, exts);
@@ -1841,6 +1923,7 @@ impl McLauncherApp {
                                 self.scan_java();
                             }
                             self.sync_discord_presence();
+                            self.sync_friends_activity();
                             if self.settings.hide_on_launch {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                             }
@@ -1895,6 +1978,7 @@ impl McLauncherApp {
                     self.status_text = msg.clone();
                     self.push_instance_log(&profile_id, format!("[Launcher] {msg}"));
                     self.sync_discord_presence();
+                    self.sync_friends_activity();
                     if self.settings.hide_on_launch && self.running_games.is_empty() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -2377,6 +2461,37 @@ impl McLauncherApp {
                                 apply_ui_font(ctx, &self.settings.ui_font_path);
                                 let _ = save_launcher_settings(&self.paths, &self.settings);
                             }
+                            FilePickPurpose::AdminSoundFile => {
+                                match validate_custom_sound_file(&chosen) {
+                                    Ok((_ext, _bytes)) => {
+                                        let name = chosen
+                                            .file_stem()
+                                            .and_then(|s| s.to_str())
+                                            .unwrap_or("Sound")
+                                            .to_string();
+                                        let path_str = chosen.to_string_lossy().to_string();
+                                        if !self
+                                            .friends_store
+                                            .custom_sounds
+                                            .iter()
+                                            .any(|s| s.path == path_str)
+                                        {
+                                            self.friends_store.custom_sounds.push(
+                                                SavedCustomSound {
+                                                    id: uuid::Uuid::new_v4().to_string(),
+                                                    name: name.clone(),
+                                                    path: path_str,
+                                                },
+                                            );
+                                            let _ = save_friends(&self.paths, &self.friends_store);
+                                        }
+                                        self.show_toast(ctx, format!("Added sound: {name}"));
+                                    }
+                                    Err(e) => {
+                                        self.show_toast(ctx, e);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -2594,6 +2709,188 @@ impl McLauncherApp {
                     self.server_logs.push_back(msg);
                     self.status_text = "Server stopped".to_string();
                 }
+                WorkerEvent::TrayShowWindow => {
+                    self.in_tray = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                WorkerEvent::TrayQuitApp => {
+                    self.in_tray = false;
+                    self.tray_quit_requested = true;
+                    self.force_exit_confirmed = true;
+                    self.save_active_playtimes();
+                    if let Some(handle) = self.server_handle.take() {
+                        kill_dedicated_server(&handle);
+                    }
+                    self.friends_service.shutdown();
+                    self.tray.shutdown();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                WorkerEvent::FriendsConnectionState {
+                    connected,
+                    broker,
+                    error,
+                } => {
+                    self.friends_connected = connected;
+                    if !broker.is_empty() {
+                        self.friends_broker = broker;
+                    }
+                    self.friends_conn_error = error;
+                }
+                WorkerEvent::FriendPresenceUpdated {
+                    code,
+                    display_name,
+                    status,
+                    is_verified_admin,
+                } => {
+                    let norm = normalize_friend_code(&code);
+                    self.friends_runtime
+                        .insert(norm.clone(), (status, std::time::Instant::now()));
+                    let mut changed = false;
+                    if let Some(f) = self
+                        .friends_store
+                        .friends
+                        .iter_mut()
+                        .find(|f| normalize_friend_code(&f.code) == norm)
+                    {
+                        if !display_name.trim().is_empty() && f.display_name != display_name {
+                            f.display_name = display_name;
+                            changed = true;
+                        }
+                        if f.is_verified_admin != is_verified_admin {
+                            f.is_verified_admin = is_verified_admin;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        let _ = save_friends(&self.paths, &self.friends_store);
+                    }
+                }
+                WorkerEvent::FriendRequestReceived(req) => {
+                    let norm = normalize_friend_code(&req.from_code);
+                    let already_friend = self
+                        .friends_store
+                        .friends
+                        .iter()
+                        .any(|f| normalize_friend_code(&f.code) == norm);
+                    let already_pending = self
+                        .friends_store
+                        .pending_requests
+                        .iter()
+                        .any(|r| r.incoming && normalize_friend_code(&r.from_code) == norm);
+                    if !already_friend && !already_pending {
+                        let from_name = req.from_name.clone();
+                        self.friends_store.pending_requests.push(req);
+                        let _ = save_friends(&self.paths, &self.friends_store);
+                        self.show_toast(ctx, format!("Friend request: {from_name}"));
+                    }
+                }
+                WorkerEvent::FriendRequestAccepted {
+                    code,
+                    display_name,
+                    pair_secret,
+                } => {
+                    let norm = normalize_friend_code(&code);
+                    self.friends_store
+                        .pending_requests
+                        .retain(|r| normalize_friend_code(&r.from_code) != norm);
+                    if !self
+                        .friends_store
+                        .friends
+                        .iter()
+                        .any(|f| normalize_friend_code(&f.code) == norm)
+                    {
+                        self.friends_store.friends.push(FriendEntry {
+                            code: norm.clone(),
+                            display_name: display_name.clone(),
+                            pair_secret,
+                            added_at: chrono::Utc::now().to_rfc3339(),
+                            is_verified_admin: false,
+                            allow_sounds_manual: false,
+                        });
+                        let _ = save_friends(&self.paths, &self.friends_store);
+                        self.sync_friends_list();
+                        self.show_toast(ctx, format!("Friend added: {display_name}"));
+                        anim::emit_burst(ctx, anim::pointer_or_center(ctx), accent(), 10);
+                    }
+                }
+                WorkerEvent::FriendRemovedByPeer { code } => {
+                    let norm = normalize_friend_code(&code);
+                    self.friends_store
+                        .friends
+                        .retain(|f| normalize_friend_code(&f.code) != norm);
+                    self.friends_runtime.remove(&norm);
+                    let _ = save_friends(&self.paths, &self.friends_store);
+                    self.sync_friends_list();
+                }
+                WorkerEvent::FriendSoundReceived {
+                    from_name,
+                    sound_label,
+                    played,
+                    note,
+                } => {
+                    let status = if played {
+                        format!("🔊 {from_name}: {sound_label}")
+                    } else if let Some(n) = note {
+                        format!("Blocked {from_name}: {sound_label} ({n})")
+                    } else {
+                        format!("Skipped {from_name}: {sound_label}")
+                    };
+                    self.push_sound_log(status.clone());
+                    if played {
+                        self.show_toast(ctx, status);
+                    }
+                }
+                WorkerEvent::FriendSoundSendResult(res) => match res {
+                    Ok(summary) => {
+                        let msg = format!("Sent sound: {summary}");
+                        self.push_sound_log(msg.clone());
+                        self.show_toast(ctx, msg);
+                    }
+                    Err(e) => {
+                        self.push_sound_log(format!("Send failed: {e}"));
+                        self.show_toast(ctx, e);
+                    }
+                },
+                WorkerEvent::GithubDeviceCodeReady(res) => match res {
+                    Ok(dc) => {
+                        self.gh_device_code = Some(dc);
+                        self.gh_admin_error = None;
+                    }
+                    Err(e) => {
+                        self.gh_admin_busy = false;
+                        self.gh_admin_error = Some(e);
+                    }
+                },
+                WorkerEvent::GithubAdminLoginFinished(res) => {
+                    self.gh_admin_busy = false;
+                    self.gh_admin_cancel = None;
+                    self.gh_device_code = None;
+                    match res {
+                        Ok(session) => {
+                            let proof_ok = session.proof_published;
+                            self.friends_store.admin_session = Some(session);
+                            self.gh_admin_token_input.clear();
+                            self.gh_admin_error = None;
+                            let _ = save_friends(&self.paths, &self.friends_store);
+                            self.sync_friends_config();
+                            let msg = if proof_ok {
+                                "Verified as @sunset-launcher (Gist proof published)"
+                            } else {
+                                "Verified as @sunset-launcher (add 'gist' scope for auto-proof)"
+                            };
+                            self.show_toast(ctx, msg);
+                            anim::emit_burst(ctx, anim::pointer_or_center(ctx), accent(), 10);
+                        }
+                        Err(e) => {
+                            self.gh_admin_error = Some(e.clone());
+                            self.show_toast(ctx, e);
+                            anim::emit_edge_pulse(ctx, DANGER);
+                        }
+                    }
+                }
             }
             ctx.request_repaint();
         }
@@ -2644,6 +2941,8 @@ impl McLauncherApp {
                     Some(5)
                 } else if i.key_pressed(egui::Key::Num7) {
                     Some(6)
+                } else if i.key_pressed(egui::Key::Num8) {
+                    Some(7)
                 } else {
                     None
                 }
@@ -3210,7 +3509,11 @@ impl McLauncherApp {
                                         dot_col,
                                         bg_sidebar(),
                                     );
-                                } else if page == NavPage::Servers && is_server_running {
+                                } else if (page == NavPage::Servers && is_server_running)
+                                    || (page == NavPage::Friends
+                                        && (self.incoming_friend_requests_count() > 0
+                                            || self.any_friend_online()))
+                                {
                                     draw_running_pulse_dot(
                                         ui,
                                         Pos2::new(rect.right() - 6.0, rect.top() + 6.0),
@@ -3241,6 +3544,35 @@ impl McLauncherApp {
                                                 accent(),
                                                 bg_sidebar(),
                                             );
+                                        }
+                                        NavPage::Friends => {
+                                            let pending_n = self.incoming_friend_requests_count();
+                                            if pending_n > 0 {
+                                                let pill = Rect::from_center_size(
+                                                    Pos2::new(rect.right() - 14.0, rect.center().y),
+                                                    Vec2::new(18.0, 14.0),
+                                                );
+                                                painter.rect_filled(
+                                                    pill,
+                                                    Rounding::same(7.0),
+                                                    accent(),
+                                                );
+                                                painter.text(
+                                                    pill.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    format!("{}", pending_n.min(99)),
+                                                    egui::FontId::proportional(9.5),
+                                                    theme::accent_dark(),
+                                                );
+                                            } else if self.any_friend_online() {
+                                                draw_running_pulse_dot(
+                                                    ui,
+                                                    Pos2::new(rect.right() - 10.0, rect.center().y),
+                                                    2.8,
+                                                    accent(),
+                                                    bg_sidebar(),
+                                                );
+                                            }
                                         }
                                         NavPage::Console => {
                                             if self.log_error_count > 0 {
@@ -3615,6 +3947,8 @@ impl McLauncherApp {
 
 impl Drop for McLauncherApp {
     fn drop(&mut self) {
+        self.friends_service.shutdown();
+        self.tray.shutdown();
         if let Some(handle) = self.server_handle.take() {
             kill_dedicated_server(&handle);
         }
@@ -3624,6 +3958,8 @@ impl Drop for McLauncherApp {
 impl eframe::App for McLauncherApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_active_playtimes();
+        self.friends_service.shutdown();
+        self.tray.shutdown();
         if let Some(handle) = self.server_handle.take() {
             kill_dedicated_server(&handle);
         }
@@ -3632,10 +3968,15 @@ impl eframe::App for McLauncherApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if ctx.input(|i| i.viewport().close_requested())
             && !self.force_exit_confirmed
-            && (self.any_game_running() || self.server_handle.is_some())
+            && !self.tray_quit_requested
         {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.confirm_exit_modal = true;
+            if self.settings.minimize_to_tray_on_close && crate::tray::is_native_tray_supported() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.hide_to_tray(ctx);
+            } else if self.any_game_running() || self.server_handle.is_some() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.confirm_exit_modal = true;
+            }
         }
         self.poll_events(ctx);
         self.handle_shortcuts(ctx);
@@ -3739,6 +4080,7 @@ impl eframe::App for McLauncherApp {
                     NavPage::Discover => self.render_discover_page(ui),
                     NavPage::Instance => self.render_instance_page(ui),
                     NavPage::Servers => self.render_servers_page(ui, ctx),
+                    NavPage::Friends => self.render_friends_page(ui, ctx),
                     NavPage::Console => self.render_console_page(ui),
                     NavPage::Accounts => self.render_accounts_page(ui),
                     NavPage::Settings => self.render_settings_page(ui, ctx),

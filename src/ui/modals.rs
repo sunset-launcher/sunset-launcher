@@ -1315,8 +1315,17 @@ impl McLauncherApp {
                 title: tr(lang, "nav.servers").to_string(),
                 subtitle: tr(lang, "srv.title").to_string(),
                 keywords: "server dedicated paper purpur fabric vanilla host port серверы дедикейтед хост",
-                shortcut: "Ctrl+4",
+                shortcut: "Ctrl+2",
                 action: PaletteAction::Page(NavPage::Servers),
+            },
+            PaletteItem {
+                category: PaletteCategory::Menus,
+                icon: Icon::Friends,
+                title: tr(lang, "nav.friends").to_string(),
+                subtitle: tr(lang, "settings.friends.title").to_string(),
+                keywords: "friends tray друзья трей",
+                shortcut: "Ctrl+3",
+                action: PaletteAction::Page(NavPage::Friends),
             },
             PaletteItem {
                 category: PaletteCategory::Menus,

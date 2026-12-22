@@ -21,6 +21,8 @@ fn main() -> eframe::Result<()> {
     #[cfg(target_os = "linux")]
     let _ = storage::ensure_linux_desktop_entry(&paths);
     #[cfg(target_os = "windows")]
+    let _ = storage::ensure_windows_icon(&paths);
+    #[cfg(target_os = "windows")]
     let _ = storage::ensure_windows_shortcut(&paths);
     let profiles = load_profiles(&paths);
     let accounts = load_accounts(&paths);
@@ -44,7 +46,11 @@ fn main() -> eframe::Result<()> {
             theme::apply_modrinth_theme(&cc.egui_ctx);
             theme::apply_ui_font(&cc.egui_ctx, &settings.ui_font_path);
             Ok(Box::new(McLauncherApp::new(
-                paths, profiles, accounts, settings,
+                cc.egui_ctx.clone(),
+                paths,
+                profiles,
+                accounts,
+                settings,
             )))
         }),
     )

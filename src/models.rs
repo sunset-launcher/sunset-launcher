@@ -426,6 +426,77 @@ pub enum FilePickPurpose {
     JavaBinary,
     ServerJavaBinary,
     CustomUiFont,
+    AdminSoundFile,
+}
+
+/// Live presence status reported by a friend over the encrypted relay.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum FriendRuntimeStatus {
+    #[default]
+    Offline,
+    Online,
+    Playing {
+        instance: String,
+        version: String,
+    },
+}
+
+/// Saved mutual friend entry persisted in `friends.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FriendEntry {
+    pub code: String,
+    pub display_name: String,
+    pub pair_secret: String,
+    pub added_at: String,
+    #[serde(default)]
+    pub is_verified_admin: bool,
+    #[serde(default)]
+    pub allow_sounds_manual: bool,
+}
+
+/// Incoming or outgoing friend request waiting for confirmation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingFriendRequest {
+    pub from_code: String,
+    pub from_name: String,
+    pub secret_a: String,
+    pub received_at: String,
+    pub incoming: bool,
+}
+
+/// Authenticated GitHub creator session (restricted to login `sunset-launcher`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GithubAdminSession {
+    pub login: String,
+    pub access_token: String,
+    #[serde(default)]
+    pub gist_id: Option<String>,
+    #[serde(default)]
+    pub proof_published: bool,
+}
+
+/// Custom local audio file saved by the creator for quick soundboard sending.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedCustomSound {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+}
+
+/// Persistent friends, requests, admin session, and custom soundboard store (`friends.json`).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct FriendsStore {
+    pub my_code: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub friends: Vec<FriendEntry>,
+    #[serde(default)]
+    pub pending_requests: Vec<PendingFriendRequest>,
+    #[serde(default)]
+    pub admin_session: Option<GithubAdminSession>,
+    #[serde(default)]
+    pub custom_sounds: Vec<SavedCustomSound>,
 }
 
 /// Messages sent from background worker threads to the UI.
@@ -506,6 +577,37 @@ pub enum WorkerEvent {
     ServerTunnelFailed(String),
     ServerExited(Option<i32>),
     ServerProjectInstalled(Result<ModrinthInstallOutcome, String>),
+    TrayShowWindow,
+    TrayQuitApp,
+    FriendsConnectionState {
+        connected: bool,
+        broker: String,
+        error: Option<String>,
+    },
+    FriendPresenceUpdated {
+        code: String,
+        display_name: String,
+        status: FriendRuntimeStatus,
+        is_verified_admin: bool,
+    },
+    FriendRequestReceived(PendingFriendRequest),
+    FriendRequestAccepted {
+        code: String,
+        display_name: String,
+        pair_secret: String,
+    },
+    FriendRemovedByPeer {
+        code: String,
+    },
+    FriendSoundReceived {
+        from_name: String,
+        sound_label: String,
+        played: bool,
+        note: Option<String>,
+    },
+    FriendSoundSendResult(Result<String, String>),
+    GithubAdminLoginFinished(Result<GithubAdminSession, String>),
+    GithubDeviceCodeReady(Result<DeviceCodeInfo, String>),
 }
 
 /// Supported dedicated server software.
@@ -1287,6 +1389,10 @@ fn default_max_ram() -> u32 {
     2048
 }
 
+fn default_sound_volume() -> u32 {
+    80
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LauncherSettings {
@@ -1330,6 +1436,16 @@ pub struct LauncherSettings {
     pub default_fullscreen: bool,
     #[serde(default)]
     pub default_prefer_discrete_gpu: bool,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray_on_close: bool,
+    #[serde(default = "default_true")]
+    pub friends_enabled: bool,
+    #[serde(default = "default_true")]
+    pub allow_friend_sounds: bool,
+    #[serde(default = "default_sound_volume")]
+    pub friend_sound_volume: u32,
+    #[serde(default)]
+    pub friends_broker_addr: String,
 }
 
 impl Default for LauncherSettings {
@@ -1356,6 +1472,11 @@ impl Default for LauncherSettings {
             default_window_height: None,
             default_fullscreen: false,
             default_prefer_discrete_gpu: false,
+            minimize_to_tray_on_close: true,
+            friends_enabled: true,
+            allow_friend_sounds: true,
+            friend_sound_volume: default_sound_volume(),
+            friends_broker_addr: String::new(),
         }
     }
 }

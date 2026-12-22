@@ -31,6 +31,9 @@ pub enum Icon {
     List,      // List view toggle
     Star,      // Pin / Favorite
     Server,    // Dedicated servers
+    Friends,   // Friends list & social
+    Volume,    // Soundboard / audio trigger
+    Shield,    // Verified creator admin badge
 }
 
 /// Draws a crisp vector icon centered inside `rect` with `color`.
@@ -436,6 +439,76 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32
                     color,
                 );
             }
+        }
+        Icon::Friends => {
+            // Primary front silhouette
+            let h1 = (s * 0.16).max(2.2);
+            let c1 = Pos2::new(c.x - u * 0.22, c.y - u * 0.28);
+            painter.circle_stroke(c1, h1, st);
+            let s1 = [
+                Pos2::new(c.x - u * 0.74, c.y + u * 0.60),
+                Pos2::new(c.x - u * 0.58, c.y + u * 0.20),
+                Pos2::new(c.x - u * 0.22, c.y + u * 0.12),
+                Pos2::new(c.x + u * 0.14, c.y + u * 0.20),
+                Pos2::new(c.x + u * 0.30, c.y + u * 0.60),
+            ];
+            for w in s1.windows(2) {
+                painter.line_segment([w[0], w[1]], st);
+            }
+            // Secondary background friend silhouette
+            let h2 = (s * 0.13).max(1.9);
+            painter.circle_stroke(Pos2::new(c.x + u * 0.38, c.y - u * 0.22), h2, st);
+            let s2 = [
+                Pos2::new(c.x + u * 0.26, c.y + u * 0.18),
+                Pos2::new(c.x + u * 0.56, c.y + u * 0.24),
+                Pos2::new(c.x + u * 0.74, c.y + u * 0.56),
+            ];
+            for w in s2.windows(2) {
+                painter.line_segment([w[0], w[1]], st);
+            }
+        }
+        Icon::Volume => {
+            // Speaker cone
+            let pts = [
+                Pos2::new(c.x - u * 0.70, c.y - u * 0.22),
+                Pos2::new(c.x - u * 0.36, c.y - u * 0.22),
+                Pos2::new(c.x + u * 0.02, c.y - u * 0.56),
+                Pos2::new(c.x + u * 0.02, c.y + u * 0.56),
+                Pos2::new(c.x - u * 0.36, c.y + u * 0.22),
+                Pos2::new(c.x - u * 0.70, c.y + u * 0.22),
+            ];
+            for i in 0..pts.len() {
+                painter.line_segment([pts[i], pts[(i + 1) % pts.len()]], st);
+            }
+            // Two crisp sound arcs
+            for (rad, spread) in [(u * 0.34, 0.75_f32), (u * 0.62, 0.85_f32)] {
+                let segs = 6usize;
+                for i in 0..segs {
+                    let a0 = -spread + (2.0 * spread) * (i as f32 / segs as f32);
+                    let a1 = -spread + (2.0 * spread) * ((i + 1) as f32 / segs as f32);
+                    let p0 = Pos2::new(c.x + u * 0.06 + a0.cos() * rad, c.y + a0.sin() * rad);
+                    let p1 = Pos2::new(c.x + u * 0.06 + a1.cos() * rad, c.y + a1.sin() * rad);
+                    painter.line_segment([p0, p1], st);
+                }
+            }
+        }
+        Icon::Shield => {
+            let pts = [
+                Pos2::new(c.x, c.y - u * 0.72),
+                Pos2::new(c.x + u * 0.62, c.y - u * 0.44),
+                Pos2::new(c.x + u * 0.52, c.y + u * 0.16),
+                Pos2::new(c.x, c.y + u * 0.72),
+                Pos2::new(c.x - u * 0.52, c.y + u * 0.16),
+                Pos2::new(c.x - u * 0.62, c.y - u * 0.44),
+            ];
+            for i in 0..pts.len() {
+                painter.line_segment([pts[i], pts[(i + 1) % pts.len()]], st);
+            }
+            let p1 = Pos2::new(c.x - u * 0.24, c.y + u * 0.02);
+            let p2 = Pos2::new(c.x - u * 0.04, c.y + u * 0.22);
+            let p3 = Pos2::new(c.x + u * 0.28, c.y - u * 0.18);
+            painter.line_segment([p1, p2], st);
+            painter.line_segment([p2, p3], st);
         }
     }
 }

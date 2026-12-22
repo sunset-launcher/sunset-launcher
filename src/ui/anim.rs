@@ -366,6 +366,9 @@ pub fn compute_icon_anim(icon: Icon, hover_t: f32, press_t: f32, click_t: Option
         | Icon::Layers
         | Icon::Grid
         | Icon::Server
+        | Icon::Friends
+        | Icon::Volume
+        | Icon::Shield
         | Icon::List
         | Icon::Alert => {
             offset.y = -hover_eased * 0.6 - impulse * 1.1;

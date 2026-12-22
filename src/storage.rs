@@ -1,6 +1,6 @@
 use crate::models::{
-    Account, AccountKind, AccountStore, DedicatedServer, LauncherPaths, LauncherSettings,
-    ModLoader, Profile,
+    Account, AccountKind, AccountStore, DedicatedServer, FriendsStore, LauncherPaths,
+    LauncherSettings, ModLoader, Profile,
 };
 use std::fs;
 use std::io::Write;
@@ -454,6 +454,113 @@ fn hydrate_store_from_keyring(store: &mut AccountStore, backend: &dyn SecretBack
 /// Removes an account's stored credentials from the OS keyring when deleted.
 pub fn delete_account_secret(account_id: &str) {
     OsKeyringBackend.delete(account_id);
+}
+
+const GITHUB_ADMIN_KEYRING_ID: &str = "github-admin";
+
+/// Removes the stored GitHub creator admin token from the OS keyring.
+pub fn delete_github_admin_secret() {
+    OsKeyringBackend.delete(GITHUB_ADMIN_KEYRING_ID);
+}
+
+/// Generates a readable, unique friend code in the form `SUNSET-XXXX-YYYY-ZZZZ`.
+pub fn generate_friend_code() -> String {
+    const ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let bytes = *uuid::Uuid::new_v4().as_bytes();
+    let mut chars = [b'A'; 12];
+    for (idx, dst) in chars.iter_mut().enumerate() {
+        *dst = ALPHABET[(bytes[idx] as usize) & 31];
+    }
+    format!(
+        "SUNSET-{}{}{}{}-{}{}{}{}-{}{}{}{}",
+        chars[0] as char,
+        chars[1] as char,
+        chars[2] as char,
+        chars[3] as char,
+        chars[4] as char,
+        chars[5] as char,
+        chars[6] as char,
+        chars[7] as char,
+        chars[8] as char,
+        chars[9] as char,
+        chars[10] as char,
+        chars[11] as char,
+    )
+}
+
+/// Normalizes a friend code entered by the user (uppercase, whitespace removed).
+pub fn normalize_friend_code(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(|c| c.to_uppercase())
+        .collect()
+}
+
+fn friends_file_path(paths: &LauncherPaths) -> PathBuf {
+    paths.root.join("friends.json")
+}
+
+fn prepare_friends_for_disk(store: &FriendsStore, backend: &dyn SecretBackend) -> FriendsStore {
+    let mut disk = store.clone();
+    if let Some(session) = &mut disk.admin_session {
+        if !session.access_token.is_empty() && session.access_token != KEYRING_SENTINEL {
+            if let Ok(secret_json) = serde_json::to_string(&StoredAccountSecret {
+                access_token: session.access_token.clone(),
+                secondary_token: String::new(),
+            }) {
+                if backend.put(GITHUB_ADMIN_KEYRING_ID, &secret_json) {
+                    session.access_token = KEYRING_SENTINEL.to_string();
+                }
+            }
+        }
+    }
+    disk
+}
+
+fn hydrate_friends_from_keyring(store: &mut FriendsStore, backend: &dyn SecretBackend) {
+    if let Some(session) = &mut store.admin_session {
+        if session.access_token == KEYRING_SENTINEL {
+            if let Some(raw) = backend.get(GITHUB_ADMIN_KEYRING_ID) {
+                if let Ok(sec) = serde_json::from_str::<StoredAccountSecret>(&raw) {
+                    session.access_token = sec.access_token;
+                }
+            } else {
+                session.access_token.clear();
+            }
+        }
+    }
+}
+
+/// Loads `friends.json`, creating a new identity code on first run.
+pub fn load_friends(paths: &LauncherPaths) -> FriendsStore {
+    let path = friends_file_path(paths);
+    if !path.exists() {
+        let store = FriendsStore {
+            my_code: generate_friend_code(),
+            ..Default::default()
+        };
+        let _ = save_friends(paths, &store);
+        return store;
+    }
+
+    let mut store: FriendsStore = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    if normalize_friend_code(&store.my_code).is_empty() {
+        store.my_code = generate_friend_code();
+        let _ = save_friends(paths, &store);
+    }
+    hydrate_friends_from_keyring(&mut store, &OsKeyringBackend);
+    store
+}
+
+/// Persists `friends.json` atomically with owner-only permissions and keyring offloading.
+pub fn save_friends(paths: &LauncherPaths, store: &FriendsStore) -> Result<(), String> {
+    let disk = prepare_friends_for_disk(store, &OsKeyringBackend);
+    let json = serde_json::to_string_pretty(&disk)
+        .map_err(|e| format!("Failed to serialize friends: {e}"))?;
+    atomic_write_restricted(&friends_file_path(paths), json)
 }
 
 /// Returns standard launcher data directories (e.g. ~/.local/share/sunset-launcher on Linux).
@@ -1505,31 +1612,29 @@ mod tests {
         let _ = fs::remove_dir_all(&paths.root);
     }
 
+    #[derive(Default)]
+    struct MockKeyring {
+        map: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    }
+
+    impl SecretBackend for MockKeyring {
+        fn put(&self, account_id: &str, secret_json: &str) -> bool {
+            self.map
+                .lock()
+                .unwrap()
+                .insert(account_id.to_string(), secret_json.to_string());
+            true
+        }
+        fn get(&self, account_id: &str) -> Option<String> {
+            self.map.lock().unwrap().get(account_id).cloned()
+        }
+        fn delete(&self, account_id: &str) {
+            self.map.lock().unwrap().remove(account_id);
+        }
+    }
+
     #[test]
     fn atomic_write_and_keyring_redaction_roundtrip() {
-        use std::collections::HashMap;
-        use std::sync::Mutex;
-
-        #[derive(Default)]
-        struct MockKeyring {
-            map: Mutex<HashMap<String, String>>,
-        }
-        impl SecretBackend for MockKeyring {
-            fn put(&self, account_id: &str, secret_json: &str) -> bool {
-                self.map
-                    .lock()
-                    .unwrap()
-                    .insert(account_id.to_string(), secret_json.to_string());
-                true
-            }
-            fn get(&self, account_id: &str) -> Option<String> {
-                self.map.lock().unwrap().get(account_id).cloned()
-            }
-            fn delete(&self, account_id: &str) {
-                self.map.lock().unwrap().remove(account_id);
-            }
-        }
-
         let paths = test_paths("keyring_atomic");
         let keyring = MockKeyring::default();
         let store = AccountStore {
@@ -1650,6 +1755,61 @@ mod tests {
         remove_instance_dir(&paths, &clone).unwrap();
         assert!(!dst.exists());
         assert!(src.exists());
+
+        let _ = fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
+    fn friend_code_generation_and_normalization() {
+        let code = generate_friend_code();
+        assert!(code.starts_with("SUNSET-"));
+        assert_eq!(code.len(), 21);
+        assert_eq!(code.matches('-').count(), 3);
+        assert_eq!(
+            normalize_friend_code("  sunset-ab23-cd45-ef67 "),
+            "SUNSET-AB23-CD45-EF67"
+        );
+    }
+
+    #[test]
+    fn load_and_save_friends_roundtrip_and_keyring() {
+        let paths = test_paths("friends_roundtrip");
+        let initial = load_friends(&paths);
+        assert!(initial.my_code.starts_with("SUNSET-"));
+
+        let mut updated = initial.clone();
+        updated.display_name = "Alex".to_string();
+        updated.admin_session = Some(crate::models::GithubAdminSession {
+            login: "sunset-launcher".to_string(),
+            access_token: "ghp_secret_token".to_string(),
+            gist_id: Some("gist123".to_string()),
+            proof_published: true,
+        });
+        save_friends(&paths, &updated).unwrap();
+
+        let reloaded = load_friends(&paths);
+        assert_eq!(reloaded.my_code, initial.my_code);
+        assert_eq!(reloaded.display_name, "Alex");
+        assert_eq!(
+            reloaded.admin_session.as_ref().map(|s| s.login.as_str()),
+            Some("sunset-launcher")
+        );
+
+        let keyring = MockKeyring::default();
+        let disk = prepare_friends_for_disk(&updated, &keyring);
+        assert_eq!(
+            disk.admin_session.as_ref().map(|s| s.access_token.as_str()),
+            Some(KEYRING_SENTINEL)
+        );
+        let mut hydrated = disk;
+        hydrate_friends_from_keyring(&mut hydrated, &keyring);
+        assert_eq!(
+            hydrated
+                .admin_session
+                .as_ref()
+                .map(|s| s.access_token.as_str()),
+            Some("ghp_secret_token")
+        );
 
         let _ = fs::remove_dir_all(&paths.root);
     }
